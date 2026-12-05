@@ -4,6 +4,16 @@
 
 A FastAPI service that turns natural-language shopping queries ("electronics under $100", "women's clothing with 4+ stars") into structured filters with a local LLM, then returns the matching products from the FakeStore API.
 
+```mermaid
+flowchart LR
+    Q["Query<br/>'electronics under $100'"] --> API["FastAPI<br/>/nlp-search"]
+    API --> LLM["Mistral 7B via Ollama<br/>JSON mode"]
+    LLM --> V["Pydantic<br/>validation"]
+    V --> G["Rule-based guards<br/>prices, categories, sort"]
+    G --> F["Filter FakeStore<br/>products"]
+    F --> R["Filters +<br/>matching products"]
+```
+
 ## How it works
 
 1. A local Mistral 7B model, served by Ollama in JSON mode at temperature 0.1, converts the query into a filter object: categories, keywords, price range, minimum rating and sort order.
