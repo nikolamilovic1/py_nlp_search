@@ -39,6 +39,8 @@ The response holds the parsed `filters`, the `count` and the matching `results`.
 
 If Ollama isn't running, the API answers with status 503 and tells you how to start it.
 
+For a web interface, run the [storefront](https://github.com/nikolamilovic1/ecommerce): a React shop whose search box calls this API and shows how each query was understood.
+
 Settings: `OLLAMA_URL` (default `http://localhost:11434`) and `OLLAMA_MODEL` (default `mistral`).
 
 ## Tests
