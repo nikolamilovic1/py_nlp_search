@@ -1,12 +1,18 @@
+import json
+import os
 import re
 from typing import List, Tuple, Optional, Literal
 
 import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
-app = FastAPI()
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "mistral")
+PRODUCTS_URL = "https://fakestoreapi.com/products"
+
+app = FastAPI(title="NLP Product Search API")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
@@ -56,9 +62,9 @@ CATEGORY_SYNONYMS = {
 }
 
 VALID_CATEGORIES = {"men's clothing", "women's clothing", "jewelery", "electronics"}
-ALLOWED_SORT = {"relevance", "price_asc", "price_desc", "rating_desc"} # To prevent crash when try to sort invalid values
+ALLOWED_SORT = {"relevance", "price_asc", "price_desc", "rating_desc"}
 
-# To prevent crash when try to sort invalid values
+# Maps whatever the model returns to an allowed sort value, so validation never fails on it
 def sanitize_sort_by(value: Optional[str]) -> str:
     if not value:
         return "relevance"
@@ -85,11 +91,13 @@ def normalize_categories(cats: List[str]) -> List[str]:
     return sorted(out) #["Men", "jewelry"] -> ["jewelery", "men's clothing"]
 
 async def fetch_products() -> List[Product]:
-    async with httpx.AsyncClient(timeout=15) as client:
-        r = await client.get("https://fakestoreapi.com/products")
-        r.raise_for_status()
-        data = r.json()
-        return [Product(**p) for p in data]
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            r = await client.get(PRODUCTS_URL)
+            r.raise_for_status()
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"Could not fetch products from {PRODUCTS_URL}: {exc}") from exc
+    return [Product(**p) for p in r.json()]
 
 def apply_filters(products: List[Product], f: Filters) -> List[Product]:
     out = products[:]
@@ -127,27 +135,6 @@ def apply_filters(products: List[Product], f: Filters) -> List[Product]:
     return out
 
 async def call_mistral(query: str) -> Filters:
-#     SYSTEM = """You convert shopping queries into strict JSON filters for a product search engine.
-# Return ONLY valid JSON with this schema and no extra text:
-
-# {
-#   "categories": string[],
-#   "keywords": string[],
-#   "price_min": number|null,
-#   "price_max": number|null,
-#   "rating_min": number|null,
-#   "sort_by": "relevance" | "price_asc" | "price_desc" | "rating_desc"
-# }
-
-# Rules:
-# - If user says "under/below", set price_max; "above/over" -> price_min.
-# - "good reviews" => rating_min = 4; "excellent/4.5+" => rating_min = 4.5.
-# - Extract concrete product-type words as keywords (e.g., "running shoes" -> ["running","shoes"]).
-# - Use sort_by if the user implies it: "cheapest" -> price_asc, "best rated" -> rating_desc.
-# - If unknown, leave null/empty but output valid JSON only.
-# """
-
-
     SYSTEM = """You convert shopping queries into strict JSON filters for a product search engine.
 Return ONLY JSON with this exact schema:
 
@@ -187,35 +174,49 @@ A: {"categories":["women's clothing"],"keywords":[],"price_min":20,"price_max":5
     PROMPT = f'User query: """{query}"""\nReturn JSON now:'
 
     body = {
-        "model": "mistral",
+        "model": OLLAMA_MODEL,
         "prompt": f"{SYSTEM}\n\n{PROMPT}",
         "stream": False,
-        "options": {"temperature": 0.1}, # more deterministic
-        "format": "json"
+        "options": {"temperature": 0.1},  # more deterministic
+        "format": "json",
     }
 
-    async with httpx.AsyncClient(timeout=30) as client:
-        r = await client.post("http://localhost:11434/api/generate", json=body)
-        if r.status_code != 200:
-            raise HTTPException(status_code=502, detail=f"Ollama error: {r.text}")
-
-        data = r.json()  # {"response": "...", ...}
-        text = data.get("response", "")
-
-    # Parse JSON from model output
     try:
-        import json
+        async with httpx.AsyncClient(timeout=30) as client:
+            r = await client.post(f"{OLLAMA_URL}/api/generate", json=body)
+    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"Ollama is not reachable at {OLLAMA_URL}. "
+                f"Start it with `ollama serve` and pull the model with `ollama pull {OLLAMA_MODEL}`."
+            ),
+        ) from exc
+    except httpx.TimeoutException as exc:
+        raise HTTPException(status_code=504, detail="Ollama did not answer within 30 seconds.") from exc
+
+    if r.status_code != 200:
+        raise HTTPException(status_code=502, detail=f"Ollama error ({r.status_code}): {r.text}")
+    text = r.json().get("response", "")  # {"response": "...", ...}
+
+    # format="json" should already give valid JSON; the regex is a fallback for stray text
+    try:
         parsed = json.loads(text)
-    except Exception:
+    except json.JSONDecodeError:
         m = re.search(r"\{[\s\S]*\}", text)
-        if not m:
-            raise HTTPException(status_code=500, detail="Model returned non-JSON.")
-        import json
-        parsed = json.loads(m.group(0))
+        try:
+            parsed = json.loads(m.group(0)) if m else None
+        except json.JSONDecodeError:
+            parsed = None
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=502, detail="Model returned output that is not a JSON object.")
 
     # Validation & normalization
-    parsed["sort_by"] = sanitize_sort_by(parsed.get("sort_by")) # so Pydantic won’t explode
-    f = Filters(**parsed)
+    parsed["sort_by"] = sanitize_sort_by(parsed.get("sort_by"))
+    try:
+        f = Filters(**parsed)
+    except ValidationError as exc:
+        raise HTTPException(status_code=502, detail=f"Model output does not match the filter schema: {exc}") from exc
     f.categories = normalize_categories(f.categories)
     return f
 
