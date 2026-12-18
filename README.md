@@ -68,3 +68,7 @@ pytest
 - Keywords match case-insensitively across title, description and category, and all of them must match.
 - "Good reviews" sorts by rating instead of setting a threshold. Only an explicit threshold ("4+ stars") sets `rating_min`.
 - FakeStore is a small demo catalog, so this project shows the query-parsing approach rather than search quality at scale.
+
+## License
+
+The code is under the [MIT license](LICENSE).
